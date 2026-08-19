@@ -77,7 +77,11 @@ export function createCallbackHandler(cfg: CallbackConfig) {
     });
     cookies.set(PKCE_COOKIE, '', { path: '/', maxAge: 0 });
 
-    const dest = safeRelativeReturnPath(stored.returnTo);
+    const dest = safeRelativeReturnPath(
+      stored.returnTo,
+      '/',
+      new URL(req.url).origin
+    );
     return Response.redirect(new URL(dest, req.url), 302);
   };
 }

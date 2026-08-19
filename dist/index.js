@@ -23,26 +23,40 @@ function createState() {
 }
 
 // src/safe-redirect.ts
-var SAFE_ORIGIN = "https://safe.invalid";
-function safeRelativeReturnPath(value, fallback = "/") {
+var DEFAULT_SAFE_REDIRECT_ORIGIN = "https://safe-redirect.invalid";
+var MAX_DECODE_PASSES = 5;
+function fullyDecode(value) {
+  let decoded = value;
+  for (let i = 0; i < MAX_DECODE_PASSES; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) return decoded;
+      decoded = next;
+    } catch {
+      return null;
+    }
+  }
+  return decoded;
+}
+function safeRelativeReturnPath(value, fallback = "/", origin = DEFAULT_SAFE_REDIRECT_ORIGIN) {
   if (value == null || value === "") return fallback;
-  let decoded;
-  try {
-    decoded = decodeURIComponent(value);
-  } catch {
+  const decoded = fullyDecode(value);
+  if (decoded == null) return fallback;
+  const t = decoded.trim();
+  if (!t) return fallback;
+  if (/[\u0000-\u001f\u007f]/.test(t)) return fallback;
+  if (t.includes("\\")) return fallback;
+  const lower = t.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("vbscript:")) {
     return fallback;
   }
-  const t = decoded.trim().replace(/\\/g, "/");
-  if (t.toLowerCase().startsWith("javascript:")) return fallback;
   if (!t.startsWith("/") || t.startsWith("//")) return fallback;
   if (t.startsWith("/auth/callback")) return fallback;
   try {
-    const resolved = new URL(t, SAFE_ORIGIN);
-    if (resolved.origin !== SAFE_ORIGIN) return fallback;
-    if (resolved.protocol !== "https:") return fallback;
-    const path = `${resolved.pathname}${resolved.search}${resolved.hash}`;
-    if (!path.startsWith("/") || path.startsWith("//")) return fallback;
-    return path;
+    const base = new URL(origin);
+    const resolved = new URL(t, base);
+    if (resolved.origin !== base.origin) return fallback;
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
   } catch {
     return fallback;
   }
@@ -57,7 +71,7 @@ async function buildAuthorizeRedirect(opts) {
     JSON.stringify({
       verifier,
       state,
-      returnTo: safeRelativeReturnPath(opts.returnTo)
+      returnTo: safeRelativeReturnPath(opts.returnTo, "/")
     })
   );
   const url = new URL("/authorize", opts.brokerUrl);
@@ -127,7 +141,11 @@ function createCallbackHandler(cfg) {
       maxAge: 400 * 24 * 60 * 60
     });
     cookies.set(PKCE_COOKIE, "", { path: "/", maxAge: 0 });
-    const dest = safeRelativeReturnPath(stored.returnTo);
+    const dest = safeRelativeReturnPath(
+      stored.returnTo,
+      "/",
+      new URL(req.url).origin
+    );
     return Response.redirect(new URL(dest, req.url), 302);
   };
 }
@@ -155,7 +173,10 @@ function createAuthMiddleware(cfg) {
     if (hasSession) return null;
     const signin = new URL("/auth/signin", url.origin);
     signin.searchParams.set("silent", "1");
-    signin.searchParams.set("next", path + url.search);
+    signin.searchParams.set(
+      "next",
+      safeRelativeReturnPath(path + url.search, "/", url.origin)
+    );
     return Response.redirect(signin.toString(), 302);
   };
 }
@@ -169,61 +190,86 @@ function buildGlobalLogoutUrl(cfg) {
   url.searchParams.set("post_logout_redirect_uri", cfg.postLogoutRedirectUri);
   return url.toString();
 }
-function b64url(buf) {
-  return buf.toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+function b64urlToBuffer(input) {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = padded.length % 4 === 0 ? "" : "=".repeat(4 - padded.length % 4);
+  return Buffer.from(padded + pad, "base64");
 }
-function verifyBackchannelLogoutToken(token, secret) {
+function verifyLogoutToken(token, opts) {
   const parts = token.split(".");
-  if (parts.length !== 3 || !secret) return false;
+  if (parts.length !== 3) {
+    return { ok: false, reason: "malformed_jwt" };
+  }
   const [headerB64, payloadB64, sigB64] = parts;
   let header;
   try {
-    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+    header = JSON.parse(b64urlToBuffer(headerB64).toString("utf8"));
   } catch {
-    return false;
+    return { ok: false, reason: "bad_header" };
   }
-  if (header.alg !== "HS256") return false;
-  const expected = b64url(
-    createHmac("sha256", secret).update(`${headerB64}.${payloadB64}`).digest()
-  );
-  const a = Buffer.from(expected);
-  const b = Buffer.from(sigB64);
-  if (a.length !== b.length) return false;
-  if (!timingSafeEqual(a, b)) return false;
+  if (header.alg !== "HS256") {
+    return { ok: false, reason: "unsupported_alg" };
+  }
+  const expected = createHmac("sha256", opts.clientSecret).update(`${headerB64}.${payloadB64}`).digest();
+  const actual = b64urlToBuffer(sigB64);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    return { ok: false, reason: "bad_signature" };
+  }
+  let payload;
   try {
-    const payload = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8")
-    );
-    if (typeof payload.exp === "number" && payload.exp * 1e3 < Date.now()) {
-      return false;
-    }
-    return true;
+    payload = JSON.parse(b64urlToBuffer(payloadB64).toString("utf8"));
   } catch {
-    return false;
+    return { ok: false, reason: "bad_payload" };
   }
-}
-async function readLogoutToken(req) {
-  const contentType = req.headers.get("content-type") ?? "";
-  if (contentType.includes("application/x-www-form-urlencoded")) {
-    const text = await req.text();
-    return new URLSearchParams(text).get("logout_token");
+  const { aud } = payload;
+  if (typeof aud === "string" && aud !== opts.clientId) {
+    return { ok: false, reason: "bad_aud" };
   }
-  if (contentType.includes("application/json")) {
-    const body = await req.json().catch(() => null);
-    return typeof body?.logout_token === "string" ? body.logout_token : null;
+  if (Array.isArray(aud) && !aud.includes(opts.clientId)) {
+    return { ok: false, reason: "bad_aud" };
   }
-  const auth = req.headers.get("authorization");
-  if (auth?.startsWith("Bearer ")) return auth.slice(7).trim();
-  return null;
+  if (opts.issuer && typeof payload.iss === "string" && payload.iss !== opts.issuer) {
+    return { ok: false, reason: "bad_iss" };
+  }
+  const { events } = payload;
+  if (!events || typeof events !== "object" || !("http://schemas.openid.net/event/backchannel-logout" in events)) {
+    return { ok: false, reason: "missing_backchannel_event" };
+  }
+  const { exp } = payload;
+  if (typeof exp === "number" && exp < Math.floor(Date.now() / 1e3)) {
+    return { ok: false, reason: "expired" };
+  }
+  return { ok: true, payload };
 }
 function createBackchannelLogoutHandler(opts) {
   return async function handler(req) {
     if (req.method !== "POST") {
       return new Response("Method not allowed", { status: 405 });
     }
-    const token = await readLogoutToken(req);
-    if (!token || !verifyBackchannelLogoutToken(token, opts.clientSecret)) {
-      return new Response("Invalid logout token", { status: 401 });
+    const contentType = req.headers.get("content-type") ?? "";
+    let logoutToken = null;
+    try {
+      if (contentType.includes("application/x-www-form-urlencoded")) {
+        const form = await req.formData();
+        const v = form.get("logout_token");
+        logoutToken = typeof v === "string" ? v : null;
+      } else {
+        const body = await req.json().catch(() => null);
+        logoutToken = body?.logout_token ?? body?.logoutToken ?? null;
+      }
+    } catch {
+      return new Response("Bad request", { status: 400 });
+    }
+    if (!logoutToken || !opts.clientSecret) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    const verified = verifyLogoutToken(logoutToken, {
+      clientSecret: opts.clientSecret,
+      clientId: opts.clientId,
+      issuer: opts.issuer
+    });
+    if (!verified.ok) {
+      return new Response("Unauthorized", { status: 401 });
     }
     await opts.clearSession();
     return new Response(null, { status: 204 });
@@ -231,6 +277,7 @@ function createBackchannelLogoutHandler(opts) {
 }
 export {
   CRAWLER_UA,
+  DEFAULT_SAFE_REDIRECT_ORIGIN,
   IDENTITY_PATHS,
   LOCAL_SIGNOUT_LABEL,
   PKCE_COOKIE,
@@ -243,5 +290,5 @@ export {
   createPkcePair,
   createState,
   safeRelativeReturnPath,
-  verifyBackchannelLogoutToken
+  verifyLogoutToken
 };

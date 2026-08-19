@@ -19,7 +19,7 @@ export async function buildAuthorizeRedirect(
     JSON.stringify({
       verifier,
       state,
-      returnTo: safeRelativeReturnPath(opts.returnTo),
+      returnTo: safeRelativeReturnPath(opts.returnTo, '/'),
     })
   );
 

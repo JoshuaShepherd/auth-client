@@ -4,6 +4,8 @@
  * Skips crawler UAs — SEO control.
  */
 
+import { safeRelativeReturnPath } from './safe-redirect';
+
 const IDENTITY_PATHS = [
   /^\/account(\/|$)/,
   /^\/dashboard(\/|$)/,
@@ -44,7 +46,11 @@ export function createAuthMiddleware(cfg: MiddlewareConfig) {
 
     const signin = new URL('/auth/signin', url.origin);
     signin.searchParams.set('silent', '1');
-    signin.searchParams.set('next', path + url.search);
+    // path is from URL.pathname (server-derived); still sanitize before storing as returnTo
+    signin.searchParams.set(
+      'next',
+      safeRelativeReturnPath(path + url.search, '/', url.origin)
+    );
     return Response.redirect(signin.toString(), 302);
   };
 }

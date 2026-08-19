@@ -57,17 +57,46 @@ type SignOutConfig = {
 /** Label for local control: "Sign out of this site." — never bare "Sign out". */
 declare const LOCAL_SIGNOUT_LABEL = "Sign out of this site";
 declare function buildGlobalLogoutUrl(cfg: SignOutConfig): string;
-/** HS256 logout_token (OIDC back-channel). Returns false on any mismatch. */
-declare function verifyBackchannelLogoutToken(token: string, secret: string): boolean;
+/**
+ * Verify an OIDC-style logout_token (JWT) signed with HS256 using the client secret.
+ * Requires `events` claim containing backchannel-logout, and matching `aud` when provided.
+ */
+declare function verifyLogoutToken(token: string, opts: {
+    clientSecret: string;
+    clientId: string;
+    issuer?: string;
+}): {
+    ok: true;
+    payload: Record<string, unknown>;
+} | {
+    ok: false;
+    reason: string;
+};
 /**
  * Tenant back-channel logout receiver factory.
  * Clears local Supabase cookies when the broker POSTs after global logout.
  */
 declare function createBackchannelLogoutHandler(opts: {
-    clientSecret: string;
     clearSession: () => void | Promise<void>;
+    clientSecret: string;
+    clientId: string;
+    /** Optional issuer (AUTH_BROKER_URL) for iss claim check */
+    issuer?: string;
 }): (req: Request) => Promise<Response>;
 
-declare function safeRelativeReturnPath(value: string | null | undefined, fallback?: string): string;
+/**
+ * Restrict post-auth navigation to same-origin relative paths.
+ * Used for `next` / `redirect` / `returnTo` (OAuth callback, sign-in, signup email link).
+ *
+ * Isomorphic — no app `@/` imports. Safe for browser and Node.
+ */
+/** Dummy origin for URL parsing when the caller does not pass a real one. */
+declare const DEFAULT_SAFE_REDIRECT_ORIGIN = "https://safe-redirect.invalid";
+/**
+ * @param value - User-controlled redirect / return path
+ * @param fallback - Returned when value is missing or unsafe (default `/`)
+ * @param origin - Deployment origin used for same-origin checks (default dummy)
+ */
+declare function safeRelativeReturnPath(value: string | null | undefined, fallback?: string, origin?: string): string;
 
-export { CRAWLER_UA, type CallbackConfig, IDENTITY_PATHS, LOCAL_SIGNOUT_LABEL, type MiddlewareConfig, PKCE_COOKIE, SUPABASE_AUTH_COOKIE, type SignInOptions, type SignOutConfig, type SignOutMode, buildAuthorizeRedirect, buildGlobalLogoutUrl, createAuthMiddleware, createBackchannelLogoutHandler, createCallbackHandler, createPkcePair, createState, safeRelativeReturnPath, verifyBackchannelLogoutToken };
+export { CRAWLER_UA, type CallbackConfig, DEFAULT_SAFE_REDIRECT_ORIGIN, IDENTITY_PATHS, LOCAL_SIGNOUT_LABEL, type MiddlewareConfig, PKCE_COOKIE, SUPABASE_AUTH_COOKIE, type SignInOptions, type SignOutConfig, type SignOutMode, buildAuthorizeRedirect, buildGlobalLogoutUrl, createAuthMiddleware, createBackchannelLogoutHandler, createCallbackHandler, createPkcePair, createState, safeRelativeReturnPath, verifyLogoutToken };

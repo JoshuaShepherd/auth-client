@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export type SignOutMode = 'local' | 'global';
 
@@ -18,66 +18,86 @@ export function buildGlobalLogoutUrl(cfg: SignOutConfig): string {
   return url.toString();
 }
 
-function b64url(buf: Buffer): string {
-  return buf
-    .toString("base64")
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
+function b64urlToBuffer(input: string): Buffer {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad =
+    padded.length % 4 === 0 ? '' : '='.repeat(4 - (padded.length % 4));
+  return Buffer.from(padded + pad, 'base64');
 }
 
-/** HS256 logout_token (OIDC back-channel). Returns false on any mismatch. */
-export function verifyBackchannelLogoutToken(
+/**
+ * Verify an OIDC-style logout_token (JWT) signed with HS256 using the client secret.
+ * Requires `events` claim containing backchannel-logout, and matching `aud` when provided.
+ */
+export function verifyLogoutToken(
   token: string,
-  secret: string,
-): boolean {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !secret) return false;
-  const [headerB64, payloadB64, sigB64] = parts;
+  opts: { clientSecret: string; clientId: string; issuer?: string }
+):
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; reason: string } {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, reason: 'malformed_jwt' };
+  }
+  const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
   let header: { alg?: string; typ?: string };
   try {
-    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8")) as {
-      alg?: string;
-    };
+    header = JSON.parse(b64urlToBuffer(headerB64).toString('utf8'));
   } catch {
-    return false;
+    return { ok: false, reason: 'bad_header' };
   }
-  if (header.alg !== "HS256") return false;
-  const expected = b64url(
-    createHmac("sha256", secret).update(`${headerB64}.${payloadB64}`).digest(),
-  );
-  const a = Buffer.from(expected);
-  const b = Buffer.from(sigB64);
-  if (a.length !== b.length) return false;
-  if (!timingSafeEqual(a, b)) return false;
-  try {
-    const payload = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8"),
-    ) as { exp?: number };
-    if (typeof payload.exp === "number" && payload.exp * 1000 < Date.now()) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
+  if (header.alg !== 'HS256') {
+    return { ok: false, reason: 'unsupported_alg' };
   }
-}
 
-async function readLogoutToken(req: Request): Promise<string | null> {
-  const contentType = req.headers.get("content-type") ?? "";
-  if (contentType.includes("application/x-www-form-urlencoded")) {
-    const text = await req.text();
-    return new URLSearchParams(text).get("logout_token");
+  const expected = createHmac('sha256', opts.clientSecret)
+    .update(`${headerB64}.${payloadB64}`)
+    .digest();
+  const actual = b64urlToBuffer(sigB64);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    return { ok: false, reason: 'bad_signature' };
   }
-  if (contentType.includes("application/json")) {
-    const body = (await req.json().catch(() => null)) as
-      | { logout_token?: string }
-      | null;
-    return typeof body?.logout_token === "string" ? body.logout_token : null;
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(b64urlToBuffer(payloadB64).toString('utf8'));
+  } catch {
+    return { ok: false, reason: 'bad_payload' };
   }
-  const auth = req.headers.get("authorization");
-  if (auth?.startsWith("Bearer ")) return auth.slice(7).trim();
-  return null;
+
+  const { aud } = payload;
+  if (typeof aud === 'string' && aud !== opts.clientId) {
+    return { ok: false, reason: 'bad_aud' };
+  }
+  if (Array.isArray(aud) && !aud.includes(opts.clientId)) {
+    return { ok: false, reason: 'bad_aud' };
+  }
+
+  if (
+    opts.issuer &&
+    typeof payload.iss === 'string' &&
+    payload.iss !== opts.issuer
+  ) {
+    return { ok: false, reason: 'bad_iss' };
+  }
+
+  const { events } = payload;
+  if (
+    !events ||
+    typeof events !== 'object' ||
+    !(
+      'http://schemas.openid.net/event/backchannel-logout' in (events as object)
+    )
+  ) {
+    return { ok: false, reason: 'missing_backchannel_event' };
+  }
+
+  const { exp } = payload;
+  if (typeof exp === 'number' && exp < Math.floor(Date.now() / 1000)) {
+    return { ok: false, reason: 'expired' };
+  }
+
+  return { ok: true, payload };
 }
 
 /**
@@ -85,17 +105,49 @@ async function readLogoutToken(req: Request): Promise<string | null> {
  * Clears local Supabase cookies when the broker POSTs after global logout.
  */
 export function createBackchannelLogoutHandler(opts: {
-  clientSecret: string;
   clearSession: () => void | Promise<void>;
+  clientSecret: string;
+  clientId: string;
+  /** Optional issuer (AUTH_BROKER_URL) for iss claim check */
+  issuer?: string;
 }) {
   return async function handler(req: Request): Promise<Response> {
-    if (req.method !== "POST") {
-      return new Response("Method not allowed", { status: 405 });
+    if (req.method !== 'POST') {
+      return new Response('Method not allowed', { status: 405 });
     }
-    const token = await readLogoutToken(req);
-    if (!token || !verifyBackchannelLogoutToken(token, opts.clientSecret)) {
-      return new Response("Invalid logout token", { status: 401 });
+
+    const contentType = req.headers.get('content-type') ?? '';
+    let logoutToken: string | null = null;
+
+    try {
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        const form = await req.formData();
+        const v = form.get('logout_token');
+        logoutToken = typeof v === 'string' ? v : null;
+      } else {
+        const body = (await req.json().catch(() => null)) as {
+          logout_token?: string;
+          logoutToken?: string;
+        } | null;
+        logoutToken = body?.logout_token ?? body?.logoutToken ?? null;
+      }
+    } catch {
+      return new Response('Bad request', { status: 400 });
     }
+
+    if (!logoutToken || !opts.clientSecret) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+
+    const verified = verifyLogoutToken(logoutToken, {
+      clientSecret: opts.clientSecret,
+      clientId: opts.clientId,
+      issuer: opts.issuer,
+    });
+    if (!verified.ok) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+
     await opts.clearSession();
     return new Response(null, { status: 204 });
   };

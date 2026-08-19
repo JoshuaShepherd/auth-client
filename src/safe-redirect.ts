@@ -1,33 +1,73 @@
 /**
  * Restrict post-auth navigation to same-origin relative paths.
- * Used for `next` / `redirect` / `returnTo` (OAuth callback, sign-in return).
- * Zero app-deps so this package stays publishable.
- * Keep in sync with src/lib/auth/safe-redirect.ts.
+ * Used for `next` / `redirect` / `returnTo` (OAuth callback, sign-in, signup email link).
+ *
+ * Isomorphic — no app `@/` imports. Safe for browser and Node.
  */
-const SAFE_ORIGIN = "https://safe.invalid";
 
+/** Dummy origin for URL parsing when the caller does not pass a real one. */
+export const DEFAULT_SAFE_REDIRECT_ORIGIN = 'https://safe-redirect.invalid';
+
+const MAX_DECODE_PASSES = 5;
+
+function fullyDecode(value: string): string | null {
+  let decoded = value;
+  for (let i = 0; i < MAX_DECODE_PASSES; i++) {
+    try {
+      const next = decodeURIComponent(decoded);
+      if (next === decoded) return decoded;
+      decoded = next;
+    } catch {
+      return null;
+    }
+  }
+  return decoded;
+}
+
+/**
+ * @param value - User-controlled redirect / return path
+ * @param fallback - Returned when value is missing or unsafe (default `/`)
+ * @param origin - Deployment origin used for same-origin checks (default dummy)
+ */
 export function safeRelativeReturnPath(
   value: string | null | undefined,
-  fallback = "/",
+  fallback = '/',
+  origin: string = DEFAULT_SAFE_REDIRECT_ORIGIN
 ): string {
-  if (value == null || value === "") return fallback;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(value);
-  } catch {
+  if (value == null || value === '') return fallback;
+
+  const decoded = fullyDecode(value);
+  if (decoded == null) return fallback;
+
+  const t = decoded.trim();
+  if (!t) return fallback;
+
+  // Control chars / header injection
+  if (/[\u0000-\u001f\u007f]/.test(t)) return fallback;
+
+  // Backslashes normalize to `/` in some browsers (`/\host` → `//host`)
+  if (t.includes('\\')) return fallback;
+
+  const lower = t.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('vbscript:')
+  ) {
     return fallback;
   }
-  const t = decoded.trim().replace(/\\/g, "/");
-  if (t.toLowerCase().startsWith("javascript:")) return fallback;
-  if (!t.startsWith("/") || t.startsWith("//")) return fallback;
-  if (t.startsWith("/auth/callback")) return fallback;
+
+  // Must be a path-absolute relative URL
+  if (!t.startsWith('/') || t.startsWith('//')) return fallback;
+
+  // Avoid redirect loops into the OAuth callback itself
+  if (t.startsWith('/auth/callback')) return fallback;
+
   try {
-    const resolved = new URL(t, SAFE_ORIGIN);
-    if (resolved.origin !== SAFE_ORIGIN) return fallback;
-    if (resolved.protocol !== "https:") return fallback;
-    const path = `${resolved.pathname}${resolved.search}${resolved.hash}`;
-    if (!path.startsWith("/") || path.startsWith("//")) return fallback;
-    return path;
+    const base = new URL(origin);
+    const resolved = new URL(t, base);
+    if (resolved.origin !== base.origin) return fallback;
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
   } catch {
     return fallback;
   }
