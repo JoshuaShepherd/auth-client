@@ -99,4 +99,15 @@ declare const DEFAULT_SAFE_REDIRECT_ORIGIN = "https://safe-redirect.invalid";
  */
 declare function safeRelativeReturnPath(value: string | null | undefined, fallback?: string, origin?: string): string;
 
-export { CRAWLER_UA, type CallbackConfig, DEFAULT_SAFE_REDIRECT_ORIGIN, IDENTITY_PATHS, LOCAL_SIGNOUT_LABEL, type MiddlewareConfig, PKCE_COOKIE, SUPABASE_AUTH_COOKIE, type SignInOptions, type SignOutConfig, type SignOutMode, buildAuthorizeRedirect, buildGlobalLogoutUrl, createAuthMiddleware, createBackchannelLogoutHandler, createCallbackHandler, createPkcePair, createState, safeRelativeReturnPath, verifyLogoutToken };
+type AccountSecurityUrlOptions = {
+    brokerUrl: string;
+    /** Absolute HTTPS URL on the tenant — broker validates origin against registered clients. */
+    returnTo: string;
+};
+/**
+ * Build the broker credential-management URL for Bundle A “Manage →” links.
+ * Query param name is `return_to` (agreed broker ↔ tenant contract).
+ */
+declare function buildAccountSecurityUrl(opts: AccountSecurityUrlOptions): string;
+
+export { type AccountSecurityUrlOptions, CRAWLER_UA, type CallbackConfig, DEFAULT_SAFE_REDIRECT_ORIGIN, IDENTITY_PATHS, LOCAL_SIGNOUT_LABEL, type MiddlewareConfig, PKCE_COOKIE, SUPABASE_AUTH_COOKIE, type SignInOptions, type SignOutConfig, type SignOutMode, buildAccountSecurityUrl, buildAuthorizeRedirect, buildGlobalLogoutUrl, createAuthMiddleware, createBackchannelLogoutHandler, createCallbackHandler, createPkcePair, createState, safeRelativeReturnPath, verifyLogoutToken };

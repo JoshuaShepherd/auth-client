@@ -275,6 +275,13 @@ function createBackchannelLogoutHandler(opts) {
     return new Response(null, { status: 204 });
   };
 }
+
+// src/account-security.ts
+function buildAccountSecurityUrl(opts) {
+  const url = new URL("/account/security", opts.brokerUrl);
+  url.searchParams.set("return_to", opts.returnTo);
+  return url.toString();
+}
 export {
   CRAWLER_UA,
   DEFAULT_SAFE_REDIRECT_ORIGIN,
@@ -282,6 +289,7 @@ export {
   LOCAL_SIGNOUT_LABEL,
   PKCE_COOKIE,
   SUPABASE_AUTH_COOKIE,
+  buildAccountSecurityUrl,
   buildAuthorizeRedirect,
   buildGlobalLogoutUrl,
   createAuthMiddleware,
